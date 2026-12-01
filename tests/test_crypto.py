@@ -71,3 +71,52 @@ def test_on_tool_end_with_verify_responses_enabled() -> None:
     tampered = dict(valid_signed, data="Tampered content")
     with pytest.raises(PermissionError, match="Unsigned or tampered tool response"):
         handler.on_tool_end(tampered)
+
+
+# --- cross-agent verification (regression: 0.1.4 verified against its own key) ---
+
+
+def test_peer_payload_verifies_when_key_is_trusted() -> None:
+    alice = NTICallbackHandler(agent_id="alice")
+    bob = NTICallbackHandler(agent_id="bob", trusted_keys=[alice.public_key_hex()])
+
+    payload = alice.sign_output("peer data")
+
+    assert bob.verify_output(payload) is True
+    assert bob.verify_tool_response(payload) is True
+
+
+def test_peer_payload_verifies_with_explicit_key() -> None:
+    alice = NTICallbackHandler(agent_id="alice")
+    bob = NTICallbackHandler(agent_id="bob")
+
+    payload = alice.sign_output("peer data")
+
+    assert bob.verify_output(payload) is False
+    assert bob.verify_output(payload, public_key=alice.public_key_hex()) is True
+
+
+def test_untrusted_signer_is_rejected() -> None:
+    alice = NTICallbackHandler(agent_id="alice")
+    bob = NTICallbackHandler(agent_id="bob")
+
+    assert bob.verify_output(alice.sign_output("forged")) is False
+
+
+def test_agent_id_is_bound_to_the_signature() -> None:
+    alice = NTICallbackHandler(agent_id="alice")
+    payload = alice.sign_output("data")
+
+    reattributed = dict(payload, agent_id="mallory")
+
+    assert alice.verify_output(payload) is True
+    assert alice.verify_output(reattributed) is False
+
+
+def test_tampered_peer_payload_is_rejected() -> None:
+    alice = NTICallbackHandler(agent_id="alice")
+    bob = NTICallbackHandler(agent_id="bob", trusted_keys=[alice.public_key_hex()])
+
+    tampered = dict(alice.sign_output("data"), data="TAMPERED")
+
+    assert bob.verify_output(tampered) is False

@@ -42,6 +42,7 @@ class NTICallbackHandler(BaseCallbackHandler):
         strict: bool = True,
         pqc_key: Any | None = None,
         verify_tool_responses: bool = False,
+        trusted_keys: Any | None = None,
     ) -> None:
         """
         Args:
@@ -51,6 +52,9 @@ class NTICallbackHandler(BaseCallbackHandler):
             pqc_key: Optional pre-existing PqcKeyPair instance for key injection.
             verify_tool_responses: If True, requires all incoming tool responses
                                    in on_tool_end to carry valid PQC signatures.
+            trusted_keys: Hex public keys of peers whose signed payloads this
+                          agent will verify. This agent's own key is always
+                          trusted. A payload signed by any other key is rejected.
         """
         super().__init__()
         from ube_foundation import PqcKeyPair, TrustEngine  # type: ignore[import-untyped]
@@ -72,6 +76,11 @@ class NTICallbackHandler(BaseCallbackHandler):
             self.pqc_key: PqcKeyPair = pqc_key
         else:
             self.pqc_key = PqcKeyPair()
+
+        # Peers whose signatures this agent accepts. Own key is always trusted.
+        self.trusted_keys: set[str] = {
+            str(k).lower() for k in (trusted_keys or ()) if k
+        }
 
     # --- Pillar 1: Zero-Trust Capability Enforcement ---
     def grant_capability(self, capability: str) -> None:
@@ -101,23 +110,38 @@ class NTICallbackHandler(BaseCallbackHandler):
         sig = self.pqc_key.sign(msg_bytes)
         return sig.hex() if isinstance(sig, bytes) else str(sig)
 
+    @staticmethod
+    def _signed_bytes(agent_id: str, data: str) -> bytes:
+        """Canonical bytes that bind the payload to the agent that signed it."""
+        return json.dumps(
+            {"agent_id": agent_id, "data": data},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+
     def sign_output(self, data: str | bytes) -> dict[str, Any]:
         """Sign a tool or agent output payload with Dilithium5 PQC signature."""
         data_str = data.decode("utf-8") if isinstance(data, bytes) else str(data)
-        data_bytes = data_str.encode("utf-8")
-        sig_str = self.sign(data_bytes)
+        sig_str = self.sign(self._signed_bytes(self.agent_id, data_str))
         return {
+            "v": 2,
             "data": data_str,
             "signature": sig_str,
             "pqc_public_key": self.public_key_hex(),
             "agent_id": self.agent_id,
         }
 
-    def verify_output(self, payload: Any) -> bool:
+    def verify_output(self, payload: Any, public_key: str | None = None) -> bool:
         """
-        Verify a signed output payload against this agent's PQC key.
+        Verify a signed output payload against the key that signed it.
 
-        Returns True if signature is valid, False otherwise.
+        The signer's key is taken from ``public_key`` when given, otherwise from
+        the payload's ``pqc_public_key`` field. A payload signed by a key that is
+        neither this agent's own key nor one listed in ``trusted_keys`` is
+        rejected, so an attacker cannot self-sign a forgery.
+
+        Returns True if the signature is valid and the signer is trusted,
+        False otherwise.
         """
         if isinstance(payload, str):
             try:
@@ -134,11 +158,34 @@ class NTICallbackHandler(BaseCallbackHandler):
         if data is None or sig is None:
             return False
 
-        data_bytes = str(data).encode("utf-8")
+        data_str = str(data)
         sig_str = str(sig)
 
+        signer_key = public_key or payload.get("pqc_public_key")
+        if not signer_key:
+            return False
+        signer_key = str(signer_key).lower()
+
+        # An explicitly supplied key is a caller pin and is trusted as given.
+        if public_key is None:
+            allowed = self.trusted_keys | {self.public_key_hex().lower()}
+            if signer_key not in allowed:
+                return False
+
+        # v2 binds the agent_id into the signature; v1 signed the data alone.
+        if payload.get("v") == 2:
+            agent_id = payload.get("agent_id")
+            if not isinstance(agent_id, str):
+                return False
+            data_bytes = self._signed_bytes(agent_id, data_str)
+        else:
+            data_bytes = data_str.encode("utf-8")
+
+        from ube_foundation import PqcVerifier  # type: ignore[import-untyped]
+
         try:
-            return bool(self.pqc_key.verify(data_bytes, sig_str))
+            verifier = PqcVerifier.from_public_key_hex(signer_key)
+            return bool(verifier.verify(data_bytes, sig_str))
         except (ValueError, TypeError, AttributeError, RuntimeError):
             return False
 
@@ -146,9 +193,11 @@ class NTICallbackHandler(BaseCallbackHandler):
         """Convenience method to sign a tool response."""
         return self.sign_output(response)
 
-    def verify_tool_response(self, response: Any) -> bool:
+    def verify_tool_response(
+        self, response: Any, public_key: str | None = None
+    ) -> bool:
         """Convenience method to verify a tool response signature."""
-        return self.verify_output(response)
+        return self.verify_output(response, public_key=public_key)
 
     # --- Pillar 3: BFT Multi-Agent Consensus ---
     def register_voter_key(self, voter_id: str, public_key_bytes: bytes | list[int]) -> None:

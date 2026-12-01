@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "langchain-nti"
-version = "0.1.4"
+version = "0.1.5"
 description = "Full 5-pillar NTI post-quantum security for LangChain agents."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -35,7 +35,7 @@ classifiers = [
 
 dependencies = [
     "langchain-core>=0.3.0",
-    "ube-foundation>=0.2.1",
+    "ube-foundation>=0.4.3",
 ]
 
 [project.optional-dependencies]
